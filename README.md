@@ -6,10 +6,11 @@ WiFi fallback hotspot and setup console for OpenSprinkler Pi (OSPi).
 - A web console on port **8090** lets anyone pick a WiFi network and enter its password. They don't need a keyboard, SSH or Linux knowledge.
 - On the hotspot, phones usually pop up the setup page by themselves (captive portal). If not, browse to `http://192.168.4.1:8090/`.
 - On the home network, `http://<pi>:8090/` opens the same console, and plain `http://<pi>/` redirects to OpenSprinkler on port 8080.
+- A second tab, **IP addresses**, switches Ethernet and each saved WiFi network between automatic (DHCP) and a fixed address. Changes go on trial and undo themselves if you can't reach the Pi afterwards ([details](#ip-addresses-tab)).
 
-| On the setup hotspot (phone) | On the home network |
-|---|---|
-| <img src="docs/screenshot-hotspot.png" width="300" alt="Setup page on a phone while the hotspot is on"> | <img src="docs/screenshot-home.png" width="440" alt="Setup page opened from the home network"> |
+| On the setup hotspot (phone) | On the home network | IP addresses tab |
+|---|---|---|
+| <img src="docs/screenshot-hotspot.png" width="240" alt="Setup page on a phone while the hotspot is on"> | <img src="docs/screenshot-home.png" width="320" alt="Setup page opened from the home network"> | <img src="docs/screenshot-ip-tab.png" width="240" alt="The IP addresses tab on a phone"> |
 
 Network names in these screenshots are examples.
 
