@@ -6,10 +6,11 @@ WiFi fallback hotspot and setup console for OpenSprinkler Pi (OSPi).
 - A web console on port **8090** lets anyone pick a WiFi network and enter its password. They don't need a keyboard, SSH or Linux knowledge.
 - On the hotspot, phones usually pop up the setup page by themselves (captive portal). If not, browse to `http://192.168.4.1:8090/`.
 - On the home network, `http://<pi>:8090/` opens the same console, and plain `http://<pi>/` redirects to OpenSprinkler on port 8080.
+- A second tab, **IP addresses**, switches Ethernet and each saved WiFi network between automatic (DHCP) and a fixed address. Changes go on trial and undo themselves if you can't reach the Pi afterwards ([details](#ip-addresses-tab)).
 
-| On the setup hotspot (phone) | On the home network |
-|---|---|
-| <img src="docs/screenshot-hotspot.png" width="300" alt="Setup page on a phone while the hotspot is on"> | <img src="docs/screenshot-home.png" width="440" alt="Setup page opened from the home network"> |
+| On the setup hotspot (phone) | On the home network | IP addresses tab |
+|---|---|---|
+| <img src="docs/screenshot-hotspot.png" width="240" alt="Setup page on a phone while the hotspot is on"> | <img src="docs/screenshot-home.png" width="320" alt="Setup page opened from the home network"> | <img src="docs/screenshot-ip-tab.png" width="240" alt="The IP addresses tab on a phone"> |
 
 Network names in these screenshots are examples.
 
@@ -64,6 +65,18 @@ The installer warns if it can't find AP mode.
 To keep the Pi on the hotspot permanently (for a site with no router), set `RETRY_INTERVAL=0`.
 
 OpenSprinkler keeps running and watering throughout. The hotspot is only for getting the Pi back onto WiFi: OpenSprinkler's own web page loads its interface from the internet, so it may not open in a browser while the hotspot is on. Without internet there's also no weather data or time sync, and the Pi has no clock battery, so it relies on the last saved time.
+
+## IP addresses tab
+
+The **IP addresses** tab on the setup page sets each connection to either:
+- **Automatic (DHCP)**, where the router hands out the address, or
+- **a fixed (static) address**, with subnet, gateway and DNS servers.
+
+It covers the Ethernet port and each saved WiFi network. When you switch an automatic connection to fixed, the boxes start filled in with its current address, so it's easy to keep the address it already has.
+
+You can't lock yourself out. A change to a connection that's in use goes on trial. Open the setup page at the new address and tap **Keep** within 2 minutes (`CONFIRM_TIMEOUT`). If you don't, the Pi puts the old settings back by itself. If the new settings don't connect at all, the old ones come back straight away. Changes to a saved WiFi network that isn't connected are saved and used the next time it connects. The setup hotspot always stays at 192.168.4.1.
+
+<img src="docs/screenshot-ip-tab.png" width="300" alt="The IP addresses tab on a phone">
 
 ## Notes and limits
 
