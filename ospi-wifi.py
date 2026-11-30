@@ -31,7 +31,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0"
+VERSION = "1.1"
 CONF_PATH = os.environ.get("OSPI_WIFI_CONF", "/etc/ospi-wifi.conf")
 STATE_DIR = os.environ.get("OSPI_WIFI_STATE", "/var/lib/ospi-wifi")
 SYSFS_NET = os.environ.get("OSPI_WIFI_SYSFS", "/sys/class/net")
@@ -54,6 +54,7 @@ DEFAULTS = {
     "DISCONNECT_GRACE": "60",
     "RETRY_INTERVAL": "300",         # 0 = never leave the hotspot by itself
     "CONNECT_TIMEOUT": "45",
+    "CONFIRM_TIMEOUT": "120",        # seconds to tap Keep after an IP change
     "DEBUG": "no",
 }
 
@@ -520,6 +521,11 @@ button.warn{background:#c0392b}
 form.inline{display:inline}
 a{color:#1f6feb}
 ol{padding-left:1.2rem}li{margin:.3rem 0}
+nav.tabs{display:flex;gap:.3rem;margin:0 0 1rem;border-bottom:2px solid #dde2e7}
+nav.tabs a{padding:.55rem .9rem;text-decoration:none;color:#45505a;border-radius:6px 6px 0 0;margin-bottom:-2px}
+nav.tabs a.on{color:#1d2329;font-weight:600;border:2px solid #dde2e7;border-bottom-color:#f3f5f7;background:#f3f5f7}
+.msg.trial{background:#fff8e6;border-color:#e2b04a}
+label{display:block}
 """
 
 
@@ -546,8 +552,8 @@ def ospi_links(st):
 
 def render_home(st, scanned_live):
     e = html.escape
-    out = ["<h1>OpenSprinkler WiFi setup</h1>"]
-    if MSG["text"] and time.time() - MSG["time"] < 900:
+    out = ["<h1>OpenSprinkler WiFi setup</h1>", tabs("/"), pending_banner()]
+    if MSG["text"] and time.time() - MSG["time"] < 900 and not PENDING:
         out.append(f"<div class='msg{' err' if MSG['error'] else ''}'>{e(MSG['text'])}</div>")
 
     mode = st["mode"]
@@ -657,6 +663,278 @@ def valid_psk(pw):
     return (8 <= len(pw) <= 63) or (len(pw) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", pw))
 
 
+# --------------------------------------------------------------------------
+# IP addresses tab: automatic (DHCP) or fixed (static) IPv4 per connection
+# --------------------------------------------------------------------------
+
+PENDING = {}   # a change on trial: token, con, label, old, deadline
+
+
+def ethernet_devices():
+    _, rows, _ = terse("-f", "DEVICE,TYPE,STATE,CONNECTION", "device")
+    return [{"dev": r[0], "state": r[2], "con": "" if r[3] in ("", "--") else r[3]}
+            for r in rows if len(r) >= 4 and r[1] == "ethernet"]
+
+
+def ethernet_profile(dev):
+    """The profile for an Ethernet port: the active one, else one bound to it."""
+    if dev["con"]:
+        return dev["con"]
+    _, rows, _ = terse("-f", "NAME,TYPE", "connection", "show")
+    names = [r[0] for r in rows if len(r) >= 2 and r[1] == "802-3-ethernet"]
+    for n in names:
+        if get_value(n, "connection.interface-name") in ("", dev["dev"]):
+            return n
+    return ""
+
+
+def ip_settings(con):
+    return {k: get_value(con, "ipv4." + k) for k in ("method", "addresses", "gateway", "dns")}
+
+
+def live_ip(dev):
+    rc, out, _ = nm("-t", "-f", "IP4", "device", "show", dev)
+    live = {"addresses": [], "gateway": "", "dns": []}
+    for line in out.splitlines():
+        k, _, v = line.partition(":")
+        if k.startswith("IP4.ADDRESS"):
+            live["addresses"].append(v)
+        elif k == "IP4.GATEWAY":
+            live["gateway"] = v
+        elif k.startswith("IP4.DNS"):
+            live["dns"].append(v)
+    return live
+
+
+def ipv4_args(s):
+    """nmcli modify arguments for a settings dict (method last; nmcli checks at the end)."""
+    return ["ipv4.addresses", s.get("addresses", ""), "ipv4.gateway", s.get("gateway", ""),
+            "ipv4.dns", s.get("dns", ""), "ipv4.method", s.get("method") or "auto"]
+
+
+def parse_static(form):
+    """Check a fixed-address form. Returns (settings, None) or (None, error text)."""
+    try:
+        ip = ipaddress.IPv4Address(form("ip").strip())
+    except ValueError:
+        return None, "The IP address isn't valid. It looks like 192.168.1.50."
+    sub = form("prefix").strip() or "24"
+    try:
+        prefix = (ipaddress.IPv4Network(f"0.0.0.0/{sub}").prefixlen if "." in sub
+                  else int(sub.lstrip("/")))
+        if not 8 <= prefix <= 30:
+            raise ValueError
+    except ValueError:
+        return None, "The subnet isn't valid. Most home networks use 24 (255.255.255.0)."
+    iface = ipaddress.IPv4Interface(f"{ip}/{prefix}")
+    if ip in (iface.network.network_address, iface.network.broadcast_address):
+        return None, f"{ip} can't be used on a /{prefix} network. Pick another address."
+    gw = form("gateway").strip()
+    if gw:
+        try:
+            g = ipaddress.IPv4Address(gw)
+        except ValueError:
+            return None, "The gateway (router) address isn't valid."
+        if g not in iface.network or g == ip:
+            return None, f"The gateway {gw} must be another address on {iface.network}."
+    dns = [d for d in re.split(r"[\s,]+", form("dns").strip()) if d]
+    try:
+        dns = [str(ipaddress.IPv4Address(d)) for d in dns[:3]]
+    except ValueError:
+        return None, "A DNS server address isn't valid. Use addresses like 1.1.1.1."
+    return {"method": "manual", "addresses": f"{ip}/{prefix}", "gateway": gw,
+            "dns": ",".join(dns)}, None
+
+
+def editable_profiles():
+    """name -> (label, is_active, device or None) for every profile the tab may change."""
+    out = {}
+    for d in ethernet_devices():
+        name = ethernet_profile(d)
+        if name:
+            out[name] = (f"Ethernet ({d['dev']})", d["con"] == name, d["dev"])
+    st = get_status()
+    for p in saved_profiles():
+        active = st["mode"] == "client" and st["con"] == p["name"]
+        out[p["name"]] = (f"WiFi network {p['ssid']}", active, IFACE if active else None)
+    return out
+
+
+def do_apply_ip(con, label, new, active):
+    time.sleep(2)  # let the reply reach the browser first
+    with LOCK:
+        old = ip_settings(con)
+        rc, _, err = nm("connection", "modify", con, *ipv4_args(new))
+        if rc != 0:
+            set_msg(f"Couldn't save the settings for {label}: {short_err(err)}", error=True)
+            return
+        if not active:
+            set_msg(f"Saved for {label}. They're used next time it connects.")
+            return
+        rc, _, err = nm("--wait", "30", "connection", "up", con, timeout=45)
+        if rc != 0:
+            nm("connection", "modify", con, *ipv4_args(old))
+            nm("--wait", "30", "connection", "up", con, timeout=45)
+            set_msg(f"{label} didn't come up with the new settings ({short_err(err)}), "
+                    "so the old ones are back.", error=True)
+            return
+        token = base64.urlsafe_b64encode(os.urandom(9)).decode()
+        PENDING.clear()
+        PENDING.update(token=token, con=con, label=label, old=old,
+                       deadline=time.time() + cfg_int("CONFIRM_TIMEOUT"))
+        set_msg(f"New settings for {label} are on trial. Tap Keep to keep them.")
+    threading.Thread(target=rollback_watch, args=(token,), daemon=True).start()
+
+
+def rollback_watch(token):
+    while PENDING.get("token") == token:
+        if time.time() >= PENDING["deadline"]:
+            revert_pending("Nobody tapped Keep in time, so the previous settings are back")
+            return
+        time.sleep(2)
+
+
+def revert_pending(reason, error=True):
+    with LOCK:
+        p = dict(PENDING)
+        PENDING.clear()
+        if not p:
+            return
+        nm("connection", "modify", p["con"], *ipv4_args(p["old"]))
+        nm("--wait", "30", "connection", "up", p["con"], timeout=45)
+        set_msg(f"{reason} for {p['label']}.", error=error)
+
+
+def tabs(active):
+    items = [("/", "WiFi"), ("/network", "IP addresses")]
+    return "<nav class=tabs>" + "".join(
+        f"<a href='{u}'{' class=on aria-current=page' if u == active else ''}>{t}</a>"
+        for u, t in items) + "</nav>"
+
+
+def pending_banner():
+    if not PENDING:
+        return ""
+    e = html.escape
+    left = max(0, int(PENDING["deadline"] - time.time()))
+    tok = e(PENDING["token"])
+    return ("<div class='msg trial'><b>Keep the new settings for "
+            f"{e(PENDING['label'])}?</b> If you don't answer, the previous settings come back "
+            f"in about {left} seconds.<div style='margin-top:.6rem;display:flex;gap:.6rem'>"
+            f"<form method=post action=/network/keep class=inline><input type=hidden name=token value='{tok}'>"
+            "<button>Keep</button></form>"
+            f"<form method=post action=/network/undo class=inline><input type=hidden name=token value='{tok}'>"
+            "<button class=sec>Undo now</button></form></div></div>")
+
+
+def ip_form(con, label, active, dev):
+    e = html.escape
+    s = ip_settings(con)
+    live = live_ip(dev) if dev else {"addresses": [], "gateway": "", "dns": []}
+    fixed = s["method"] == "manual"
+    if fixed:
+        addr = s["addresses"].split(",")[0].strip()
+        gw, dns = s["gateway"], s["dns"].replace(",", ", ")
+        note = ""
+    else:
+        addr = live["addresses"][0] if live["addresses"] else ""
+        gw, dns = live["gateway"], ", ".join(live["dns"])
+        note = ("<p class=muted>The boxes are filled in from the current automatic address, "
+                "so you can make it fixed as it is.</p>" if addr else "")
+    ip, _, prefix = addr.partition("/")
+    now = ", ".join(live["addresses"]) or "none"
+    out = [f"<p class=muted>Now: {'fixed' if fixed else 'automatic'}"
+           f"{', address ' + e(now) if dev else ' (not connected right now)'}"
+           f"{', gateway ' + e(live['gateway']) if live['gateway'] else ''}</p>",
+           "<form method=post action=/network/apply>",
+           f"<input type=hidden name=con value='{e(con)}'>",
+           f"<label class=net><input type=radio name=mode value=auto{'' if fixed else ' checked'} "
+           "onclick=\"this.form.querySelector('.fix').hidden=true\"> Automatic (DHCP from the router)</label>",
+           f"<label class=net><input type=radio name=mode value=manual{' checked' if fixed else ''} "
+           "onclick=\"this.form.querySelector('.fix').hidden=false\"> Fixed address (static)</label>",
+           f"<div class=fix{'' if fixed else ' hidden'}>", note,
+           "<label>IP address<input type=text name=ip inputmode=decimal autocomplete=off "
+           f"placeholder='192.168.1.50' value='{e(ip)}'></label>",
+           "<label>Subnet (24 is 255.255.255.0)<input type=text name=prefix inputmode=decimal "
+           f"autocomplete=off placeholder='24' value='{e(prefix or '24')}'></label>",
+           "<label>Gateway (your router)<input type=text name=gateway inputmode=decimal "
+           f"autocomplete=off placeholder='192.168.1.1' value='{e(gw)}'></label>",
+           "<label>DNS servers (optional, comma between)<input type=text name=dns autocomplete=off "
+           f"placeholder='192.168.1.1, 1.1.1.1' value='{e(dns)}'></label></div>",
+           "<p><button>Save</button></p></form>"]
+    if active:
+        out.append("<p class=muted>This connection is in use. New settings start on trial: "
+                   f"you'll have {cfg_int('CONFIRM_TIMEOUT')} seconds to open this page at the new "
+                   "address and tap Keep, or the old settings come back by themselves.</p>")
+    return "".join(out)
+
+
+def render_network(sel_wifi):
+    e = html.escape
+    out = ["<h1>OpenSprinkler WiFi setup</h1>", tabs("/network"), pending_banner()]
+    if MSG["text"] and time.time() - MSG["time"] < 900 and not PENDING:
+        out.append(f"<div class='msg{' err' if MSG['error'] else ''}'>{e(MSG['text'])}</div>")
+    for d in ethernet_devices():
+        name = ethernet_profile(d)
+        out.append(f"<section><h2>Ethernet ({e(d['dev'])})</h2>")
+        if name:
+            active = d["con"] == name
+            out.append(ip_form(name, f"Ethernet ({d['dev']})", active, d["dev"] if active else None))
+        else:
+            out.append("<p class=muted>No settings saved for this port yet. Plug in a cable "
+                       "and it will appear here.</p>")
+        out.append("</section>")
+    saved = saved_profiles()
+    out.append("<section><h2>WiFi</h2>")
+    if saved:
+        st = get_status()
+        names = [p["name"] for p in saved]
+        cur = sel_wifi if sel_wifi in names else (
+            st["con"] if st["mode"] == "client" and st["con"] in names else names[0])
+        if len(saved) > 1:
+            out.append("<form method=get action=/network><label>Network "
+                       "<select name=wifi onchange='this.form.submit()' style='font-size:1rem;"
+                       "padding:.4rem;margin:.3rem 0 .6rem;width:100%'>" + "".join(
+                           f"<option value='{e(p['name'])}'{' selected' if p['name'] == cur else ''}>"
+                           f"{e(p['ssid'])}</option>" for p in saved) +
+                       "</select></label><noscript><button class=sec>Show</button></noscript></form>")
+        p = next(x for x in saved if x["name"] == cur)
+        active = st["mode"] == "client" and st["con"] == cur
+        out.append(f"<p><b>{e(p['ssid'])}</b></p>")
+        out.append(ip_form(cur, f"WiFi network {p['ssid']}", active, IFACE if active else None))
+    else:
+        out.append("<p class=muted>No saved WiFi networks yet. Join one on the WiFi tab first.</p>")
+    out.append("</section><p class=muted>The setup hotspot always uses "
+               f"{e(HOTSPOT_IP)}; it isn't changed here.</p>")
+    return page("IP addresses", "".join(out))
+
+
+def render_ip_applying(label, new, active, from_same):
+    e = html.escape
+    host = socket.gethostname()
+    port = CFG["CONSOLE_PORT"]
+    if new["method"] == "manual":
+        url = f"http://{new['addresses'].split('/')[0]}:{port}/network"
+    else:
+        url = f"http://{host}.local:{port}/network"
+    body = [f"<h1>Applying the new settings for {e(label)}…</h1><section>"]
+    if not active:
+        body.append("<p>Saved. They'll be used next time this connection comes up.</p>"
+                    "<p><a href='/network'>Back</a></p>")
+    else:
+        body.append(
+            "<ol>"
+            f"<li>If you reached this page through {e(label)}, it will stop responding in a moment.</li>"
+            f"<li>Open <a href='{e(url)}'>{e(url)}</a>"
+            + (" (or find the Pi's new address in your router)" if new["method"] != "manual" else "")
+            + ".</li>"
+            f"<li>Tap <b>Keep</b> within {cfg_int('CONFIRM_TIMEOUT')} seconds.</li></ol>"
+            "<p>If you don't, the Pi puts the old settings back by itself, so you can't get locked out.</p>"
+            "<p><a href='/network'>Refresh this page</a> if you're still connected.</p>")
+    body.append("</section>")
+    return page("Applying", "".join(body))
+
+
 class ConsoleHandler(BaseHTTPRequestHandler):
     server_version = "ospi-wifi/" + VERSION
 
@@ -708,7 +986,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._touch()
         if not self._authorised():
             return
-        path = urllib.parse.urlparse(self.path).path
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/network":
+            sel = urllib.parse.parse_qs(parsed.query).get("wifi", [""])[0]
+            return self._send(200, render_network(sel))
         if path != "/":
             return self._redirect("/")
         st = get_status()
@@ -734,7 +1016,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         f = lambda k: form.get(k, [""])[0]
         path = urllib.parse.urlparse(self.path).path
 
-        if LOCK.locked() and path in ("/connect", "/hotspot", "/scan"):
+        if LOCK.locked() and path in ("/connect", "/hotspot", "/scan", "/network/apply"):
             return self._send(200, render_notice(
                 "Busy", "The Pi is changing WiFi settings right now. Try again in a minute."))
 
@@ -776,6 +1058,40 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 f"Join it, then open <b>http://{HOTSPOT_IP}:{CFG['CONSOLE_PORT']}/</b>."))
             threading.Thread(target=do_user_hotspot, daemon=True).start()
             return
+
+        if path == "/network/apply":
+            if PENDING:
+                return self._send(200, render_notice(
+                    "Finish the last change first",
+                    "Another change is on trial. Tap Keep or Undo on the "
+                    "<a href='/network'>IP addresses</a> page first."))
+            con = f("con")
+            prof = editable_profiles().get(con)
+            if not prof:
+                return self._redirect("/network")
+            label, active, _ = prof
+            if f("mode") == "manual":
+                new, err = parse_static(f)
+                if err:
+                    return self._send(200, render_notice("Check the settings", html.escape(err)))
+            else:
+                new = {"method": "auto", "addresses": "", "gateway": "", "dns": ""}
+            self._send(200, render_ip_applying(label, new, active, False))
+            threading.Thread(target=do_apply_ip, args=(con, label, new, active),
+                             daemon=True).start()
+            return
+
+        if path in ("/network/keep", "/network/undo"):
+            if PENDING and hmac.compare_digest(f("token").encode(), PENDING["token"].encode()):
+                if path == "/network/keep":
+                    label = PENDING["label"]
+                    PENDING.clear()
+                    set_msg(f"Kept the new settings for {label}.")
+                else:
+                    threading.Thread(target=revert_pending, args=("Undone: the previous settings are back", False),
+                                     daemon=True).start()
+                    time.sleep(1)
+            return self._redirect("/network")
 
         if path == "/scan":
             if get_status()["mode"] != "hotspot":
